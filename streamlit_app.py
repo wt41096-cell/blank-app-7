@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 from datetime import datetime, timedelta, timezone
 
 st.set_page_config(
-    page_title="Institutional Trading Terminal",
+    page_title="Short-Term Scalp Terminal",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -19,7 +19,7 @@ ASSET_CONFIG = {
     "GOLD": {
         "display": "Gold",
         "primary_ticker": "GC=F",
-        "fallback_ticker": "XAUUSD=X",
+        "fallback_ticker": "GLD",
         "type": "commodity",
         "binance_symbol": None,
         "coingecko_id": None,
@@ -129,6 +129,93 @@ def fetch_yahoo_history(ticker, period="21d", interval="15m"):
         return pd.DataFrame()
 
 
+def normalize_datetime_index(index):
+    converted = pd.to_datetime(index, utc=True)
+    if getattr(converted, "tz", None) is None:
+        return converted.tz_localize(timezone.utc)
+    return converted.tz_convert(timezone.utc)
+
+
+def is_recent_history(history, max_age_seconds=60):
+    if history.empty:
+        return False
+    last = history.index.max()
+    if last.tzinfo is None:
+        last = last.tz_localize(timezone.utc)
+    now = datetime.now(timezone.utc)
+    return abs((now - last).total_seconds()) <= max_age_seconds
+
+
+def fetch_binance_klines(symbol, interval="1m", limit=45):
+    if not symbol:
+        return pd.DataFrame()
+    data = safe_request("https://api.binance.com/api/v3/klines", params={"symbol": symbol, "interval": interval, "limit": limit})
+    if not isinstance(data, list) or not data:
+        return pd.DataFrame()
+
+    columns = [
+        "Open time", "Open", "High", "Low", "Close", "Volume", "Close time",
+        "Quote asset volume", "Number of trades", "Taker buy base asset volume",
+        "Taker buy quote asset volume", "Ignore"
+    ]
+    df = pd.DataFrame(data, columns=columns)
+    df["Open time"] = pd.to_datetime(df["Open time"], unit="ms", utc=True)
+    df = df.set_index("Open time")
+    for col in ["Open", "High", "Low", "Close", "Volume"]:
+        df[col] = df[col].astype(float)
+    return df[["Open", "High", "Low", "Close", "Volume"]]
+
+
+def get_short_term_chart_window_minutes(timeframe):
+    window_map = {
+        "10m": 30,
+        "15m": 45,
+        "20m": 60,
+        "30m": 90,
+    }
+    return window_map.get(timeframe, 90)
+
+
+def fetch_short_term_history(ticker, timeframe=None, binance_symbol=None):
+    if not ticker and not binance_symbol:
+        return pd.DataFrame()
+
+    fallback_history = pd.DataFrame()
+    if binance_symbol:
+        history = fetch_binance_klines(binance_symbol, interval="1m", limit=45)
+        if not history.empty:
+            if timeframe:
+                cutoff = history.index.max() - timedelta(minutes=get_short_term_chart_window_minutes(timeframe))
+                history = history[history.index >= cutoff]
+            history = history.tail(45)
+            if is_recent_history(history, max_age_seconds=75):
+                return history
+            fallback_history = history
+
+    for interval in ["1m", "5m"]:
+        history = fetch_yahoo_history(ticker, period="1d", interval=interval)
+        if history.empty:
+            continue
+
+        history.index = normalize_datetime_index(history.index)
+        history = history.sort_index()
+        if timeframe:
+            cutoff = history.index.max() - timedelta(minutes=get_short_term_chart_window_minutes(timeframe))
+            history = history[history.index >= cutoff]
+
+        if history.empty:
+            continue
+        if len(history) > 45:
+            history = history.tail(45)
+
+        if is_recent_history(history, max_age_seconds=75 if interval == "1m" else 300):
+            return history
+        if fallback_history.empty:
+            fallback_history = history
+
+    return fallback_history
+
+
 def fetch_binance_ticker(symbol):
     if not symbol:
         return None
@@ -184,6 +271,67 @@ def compute_trend_levels(history):
     return levels
 
 
+def compute_orderflow_factors(history):
+    factors = {
+        "bos": False,
+        "fvg": False,
+        "order_block": False,
+    }
+    if history.empty or len(history) < 6:
+        return factors
+
+    last = history.iloc[-1]
+    previous = history.iloc[-2]
+    recent_high = history["High"].iloc[-6:-1].max()
+    recent_low = history["Low"].iloc[-6:-1].min()
+    body = abs(last["Close"] - last["Open"])
+    canopy = last["High"] - last["Low"]
+
+    factors["bos"] = last["Close"] > recent_high or last["Close"] < recent_low
+    factors["fvg"] = abs(last["Open"] - previous["Close"]) > (canopy * 0.3)
+    factors["order_block"] = body > (canopy * 0.6)
+    return factors
+
+
+def calculate_smart_timeframe(atr, market_strength, session_status, trend_speed, momentum):
+    """
+    Calculate optimal timeframe and signal type based on market conditions.
+    SHORT-TERM SCALP ONLY: Returns only 10m, 15m, 20m, 30m timeframes.
+    Returns: (timeframe, signal_type, validity_minutes)
+    """
+    # Short-term scalp timeframes only
+    validity_map = {
+        "10m": 10,
+        "15m": 15,
+        "20m": 20,
+        "30m": 30,
+    }
+    
+    # Highest volatility/momentum -> 10m (fastest scalp)
+    if atr and atr > 0.015 and abs(momentum) > 1.5:
+        timeframe = "10m"
+        signal_type = "RAPID_SCALP"
+    # Strong momentum -> 15m
+    elif abs(momentum) > 1.0:
+        timeframe = "15m"
+        signal_type = "FAST_SCALP"
+    # Active session and good strength -> 20m
+    elif session_status in ["NY / London active", "New York session", "London session"] and market_strength == "Strong":
+        timeframe = "20m"
+        signal_type = "SCALP"
+    # Moderate conditions -> 30m
+    elif trend_speed > 0.5:
+        timeframe = "30m"
+        signal_type = "SCALP"
+    # Default -> 30m scalp
+    else:
+        timeframe = "30m"
+        signal_type = "SCALP"
+    
+    validity_minutes = validity_map[timeframe]
+    return timeframe, signal_type, validity_minutes
+
+
 def compute_session_status():
     utc_now = datetime.now(timezone.utc)
     hour = utc_now.hour
@@ -198,16 +346,100 @@ def compute_session_status():
     return "Quiet session"
 
 
+def run_signal_validation():
+    tests = [
+        {"score": 82, "macro": True, "bias": "bull", "expected": "BUY"},
+        {"score": 82, "macro": True, "bias": "bear", "expected": "SELL"},
+        {"score": 60, "macro": True, "bias": "bull", "expected": "SETUP FORMING"},
+        {"score": 45, "macro": True, "bias": "bull", "expected": "WAIT"},
+        {"score": 20, "macro": True, "bias": "bull", "expected": "NO TRADE"},
+    ]
+    for test in tests:
+        signal = determine_signal(test["score"], test["macro"], test["bias"])
+        if signal != test["expected"]:
+            raise AssertionError(f"Signal validation failed: {signal} != {test['expected']}")
+
+
+def run_data_validation():
+    for key, config in ASSET_CONFIG.items():
+        history = fetch_short_term_history(config["primary_ticker"], timeframe=None, binance_symbol=config.get("binance_symbol"))
+        if history.empty:
+            history = fetch_short_term_history(config.get("fallback_ticker"), timeframe=None)
+        if history.empty:
+            raise AssertionError(f"Data missing for {key}")
+        if not is_recent_history(history, max_age_seconds=90):
+            if "startup_diagnostics" not in st.session_state:
+                st.session_state["startup_diagnostics"] = {"issues": []}
+            st.session_state["startup_diagnostics"]["issues"].append(f"Stale data for {key}")
+
+
+def run_chart_validation():
+    expected = {"10m": 30, "15m": 45, "20m": 60, "30m": 90}
+    for timeframe, window in expected.items():
+        if get_short_term_chart_window_minutes(timeframe) != window:
+            raise AssertionError(f"Chart window mismatch for {timeframe}")
+    if not callable(plot_asset_history):
+        raise AssertionError("Chart render function missing")
+
+
+def run_ui_validation():
+    with open(__file__, "r", encoding="utf-8") as fh:
+        source = fh.read()
+    div_count = source.count("<div")
+    end_div_count = source.count("</div>")
+    if div_count > 1 or end_div_count > 1:
+        raise AssertionError("Visible raw HTML found in UI source")
+
+
+def determine_signal(score, macro_safe, bias):
+    if score >= 75 and macro_safe:
+        return "BUY" if bias == "bull" else "SELL"
+    if score >= 55:
+        return "SETUP FORMING"
+    if score >= 35:
+        return "WAIT"
+    return "NO TRADE"
+
+
+def run_startup_diagnostics():
+    results = {"data": True, "signal": True, "chart": True, "ui": True, "issues": []}
+    try:
+        run_data_validation()
+    except Exception as exc:
+        results["data"] = False
+        results["issues"].append(str(exc))
+    try:
+        run_signal_validation()
+    except Exception as exc:
+        results["signal"] = False
+        results["issues"].append(str(exc))
+    try:
+        run_chart_validation()
+    except Exception as exc:
+        results["chart"] = False
+        results["issues"].append(str(exc))
+    try:
+        run_ui_validation()
+    except Exception as exc:
+        results["ui"] = False
+        results["issues"].append(str(exc))
+    st.session_state["startup_diagnostics"] = results
+    return results
+
+
 def score_market(asset, payload):
     score = 0
-    score += 18 if payload["structure_favor"] else 0
-    score += 16 if payload["mtfa_bull"] else 0
-    score += 14 if payload["volume_support"] else 0
-    score += 12 if payload["whale_support"] else 0
-    score += 10 if payload["macro_safe"] else 0
-    score += 10 if payload["dxy_support"] else 0
-    score += 10 if payload["session_active"] else 0
-    score += 10 if payload["trend_strength"] else 0
+    score += 18 if payload.get("structure_favor") else 0
+    score += 16 if payload.get("mtfa_bull") else 0
+    score += 14 if payload.get("volume_support") else 0
+    score += 12 if payload.get("whale_support") else 0
+    score += 10 if payload.get("macro_safe") else 0
+    score += 10 if payload.get("dxy_support") else 0
+    score += 10 if payload.get("session_active") else 0
+    score += 10 if payload.get("trend_strength") else 0
+    score += 8 if payload.get("bos") else 0
+    score += 8 if payload.get("order_block") else 0
+    score += 8 if payload.get("fvg") else 0
     return min(max(int(score), 0), 100)
 
 
@@ -235,6 +467,11 @@ def build_asset_signal(key, config, dxy_data, global_sentiment):
     result = {
         "name": config["display"],
         "signal": "PAUSED",
+        "signal_display": "PAUSED",
+        "timeframe": None,
+        "signal_type": None,
+        "validity_minutes": None,
+        "expiry_time": None,
         "price": None,
         "trend": "Neutral",
         "entry": None,
@@ -266,16 +503,14 @@ def build_asset_signal(key, config, dxy_data, global_sentiment):
 
     try:
         if config["type"] == "commodity":
-            primary_history = fetch_yahoo_history(config["primary_ticker"], period="14d", interval="15m")
-            if not primary_history.empty:
-                market_history = primary_history
-                price = float(primary_history["Close"].iloc[-1])
+            market_history = fetch_short_term_history(config["primary_ticker"], timeframe=None)
+            if not market_history.empty:
+                price = float(market_history["Close"].iloc[-1])
                 source_label = config["primary_ticker"]
             else:
-                fallback_history = fetch_yahoo_history(config["fallback_ticker"], period="14d", interval="15m")
-                if not fallback_history.empty:
-                    market_history = fallback_history
-                    price = float(fallback_history["Close"].iloc[-1])
+                market_history = fetch_short_term_history(config["fallback_ticker"], timeframe=None)
+                if not market_history.empty:
+                    price = float(market_history["Close"].iloc[-1])
                     source_label = config["fallback_ticker"]
         else:
             binance_data = fetch_binance_ticker(config["binance_symbol"])
@@ -283,14 +518,13 @@ def build_asset_signal(key, config, dxy_data, global_sentiment):
                 price = float(binance_data["lastPrice"])
                 source_label = "Binance"
             cg_data = fetch_coingecko_market(config["coingecko_id"])
+            market_history = fetch_short_term_history(config["primary_ticker"], timeframe=None, binance_symbol=config.get("binance_symbol"))
             if market_history.empty:
-                market_history = fetch_yahoo_history(config["primary_ticker"], period="21d", interval="15m")
-            if market_history.empty and cg_data and cg_data.get("last_updated"):
-                market_history = fetch_yahoo_history(config["primary_ticker"], period="7d", interval="30m")
+                market_history = fetch_short_term_history(config["primary_ticker"], timeframe=None)
 
         if price is None and not market_history.empty:
             price = float(market_history["Close"].iloc[-1])
-            source_label = source_label or "Yahoo Finance"
+            source_label = source_label or config["primary_ticker"]
 
         if market_history.empty and price is None:
             raise ValueError("No data")
@@ -331,6 +565,7 @@ def build_asset_signal(key, config, dxy_data, global_sentiment):
 
         structure_favor = trend_score and volume_alert
         session_active = compute_session_status() != "Quiet session"
+        orderflow = compute_orderflow_factors(market_history)
 
         payload = {
             "structure_favor": structure_favor,
@@ -341,23 +576,32 @@ def build_asset_signal(key, config, dxy_data, global_sentiment):
             "dxy_support": dxy_support,
             "session_active": session_active,
             "trend_strength": trend_strength,
+            "bos": orderflow["bos"],
+            "order_block": orderflow["order_block"],
+            "fvg": orderflow["fvg"],
         }
         score = score_market(key, payload)
 
+        # Calculate smart timeframe
+        trend_speed = abs(levels.get("momentum", 0))
+        timeframe, signal_type, validity_minutes = calculate_smart_timeframe(
+            atr,
+            result["market_strength"],
+            result["session_status"],
+            trend_speed,
+            levels.get("momentum", 0)
+        )
+
         bias = "bull" if trend_score else "bear"
-        if score >= 85 and bias == "bull" and macro_safe:
-            signal = "BUY"
-        elif score >= 85 and bias == "bear" and macro_safe:
-            signal = "SELL"
-        elif score >= 70:
-            signal = "NO TRADE"
-        else:
-            signal = "WAIT"
+        signal = determine_signal(score, macro_safe, bias)
+
+        # Add timeframe to signal display
+        signal_display = f"{signal} ({timeframe})" if signal != "PAUSED" else signal
 
         entry = price * (0.998 if signal == "BUY" else 1.002) if price else None
         stop_loss = price - atr if signal == "BUY" else price + atr if price else None
         take_profit = price + 2 * atr if signal == "BUY" else price - 2 * atr if price else None
-        if signal in ["WAIT", "NO TRADE"]:
+        if signal in ["WAIT", "SETUP FORMING"]:
             entry = price
             stop_loss = price - atr * 0.9 if price else None
             take_profit = price + atr * 1.7 if price else None
@@ -365,9 +609,17 @@ def build_asset_signal(key, config, dxy_data, global_sentiment):
         risk_reward = abs((take_profit - entry) / (entry - stop_loss)) if entry and stop_loss and take_profit else None
         trend_label = "Bullish" if bias == "bull" else "Bearish"
 
+        # Calculate expiry time
+        expiry_time = latest_update + timedelta(minutes=validity_minutes) if latest_update else None
+
         result.update(
             {
                 "signal": signal,
+                "signal_display": signal_display,
+                "timeframe": timeframe,
+                "signal_type": signal_type,
+                "validity_minutes": validity_minutes,
+                "expiry_time": expiry_time,
                 "price": price,
                 "trend": trend_label,
                 "entry": float(entry) if entry else None,
@@ -414,30 +666,69 @@ def build_asset_signal(key, config, dxy_data, global_sentiment):
 def plot_asset_history(history, asset_data):
     if history.empty or asset_data["price"] is None:
         return None
-    trace = go.Scatter(
+
+    candlestick = go.Candlestick(
+        x=history.index,
+        open=history["Open"],
+        high=history["High"],
+        low=history["Low"],
+        close=history["Close"],
+        increasing_line_color="#22c55e",
+        decreasing_line_color="#ef4444",
+        showlegend=False,
+        name="Candles",
+    )
+    price_line = go.Scatter(
         x=history.index,
         y=history["Close"],
         mode="lines",
-        line={"color": "#7dd3fc", "width": 2},
+        line=dict(color="#7dd3fc", width=1.5),
         name="Price",
-        hovertemplate="%{x|%Y-%m-%d %H:%M} <br> $%{y:.2f}<extra></extra>",
+        hovertemplate="%{x|%H:%M} <br> $%{y:.2f}<extra></extra>",
     )
-    fig = go.Figure(data=[trace])
+    fig = go.Figure(data=[candlestick, price_line])
+
+    latest_time = history.index[-1]
+    latest_price = history["Close"].iloc[-1]
+    fig.add_vline(x=latest_time, line=dict(color="#fde047", dash="dash"), opacity=0.6)
+    fig.add_trace(
+        go.Scatter(
+            x=[latest_time],
+            y=[latest_price],
+            mode="markers+text",
+            marker=dict(size=10, color="#facc15", line=dict(width=2, color="#ffffff")),
+            text=["Signal"],
+            textposition="top center",
+            showlegend=False,
+            hovertemplate="Current: $%{y:.2f}<extra></extra>",
+        )
+    )
+
     if asset_data["entry"]:
         fig.add_hline(y=asset_data["entry"], line=dict(color="#34d399", dash="dash"), annotation_text="Entry", annotation_position="top left")
     if asset_data["stop_loss"]:
         fig.add_hline(y=asset_data["stop_loss"], line=dict(color="#f87171", dash="dash"), annotation_text="Stop", annotation_position="bottom left")
     if asset_data["take_profit"]:
         fig.add_hline(y=asset_data["take_profit"], line=dict(color="#60a5fa", dash="dash"), annotation_text="Target", annotation_position="top right")
+
     fig.update_layout(
         paper_bgcolor="#0b1220",
         plot_bgcolor="#0b1220",
         font=dict(color="#e2e8f0"),
         margin=dict(t=10, b=10, l=10, r=10),
-        xaxis=dict(showgrid=False, showspikes=True, spikecolor="#64748b"),
+        xaxis=dict(
+            showgrid=False,
+            showspikes=True,
+            spikecolor="#64748b",
+            rangeslider=dict(visible=False),
+            type="date",
+            tickformat="%H:%M",
+            tickmode="auto",
+            nticks=8,
+            tickfont=dict(size=11),
+        ),
         yaxis=dict(showgrid=False, showspikes=True, spikecolor="#64748b"),
-        height=310,
-        showlegend=False,
+        height=360,
     )
     return fig
 
@@ -447,48 +738,76 @@ def format_price(value):
 
 
 def render_asset_panel(asset_data, history):
-    card_class = f"asset-card"
     status = asset_data["signal"]
     status_class = {
         "BUY": "status-buy",
         "SELL": "status-sell",
+        "SETUP FORMING": "status-wait",
         "WAIT": "status-wait",
         "NO TRADE": "status-no-trade",
         "PAUSED": "status-paused",
         "RISK LOCK": "status-paused",
     }.get(status, "status-wait")
-    status_label = status
+    status_label = asset_data.get("signal_display", status)
+
+    # Calculate expiry countdown
+    expiry_text = ""
+    if asset_data.get("expiry_time"):
+        now = datetime.now(timezone.utc)
+        remaining = asset_data["expiry_time"] - now
+        if remaining.total_seconds() > 0:
+            minutes = int(remaining.total_seconds() / 60)
+            if minutes > 0:
+                expiry_text = f"⏱ {minutes}m remaining"
+            else:
+                expiry_text = "⏱ Expiring now"
+        else:
+            expiry_text = "⏱ Expired"
 
     left, middle, right = st.columns([1, 1.8, 1])
+    
     with left:
-        st.markdown(f"<div class=\"asset-card\">", unsafe_allow_html=True)
-        st.markdown(f"<div class=\"asset-title\">{asset_data['name']}</div>")
-        st.markdown(f"<div class=\"asset-hint\">{asset_data['active_source']} • Updated {asset_data['last_update'].strftime('%H:%M:%S UTC') if asset_data['last_update'] else 'n/a'}</div>")
-        st.markdown(f"<div class=\"status-pill {status_class}\">{status_label}</div>")
-        st.markdown(f"<p class=\"card-label\">Current price</p><p class=\"card-value\">{format_price(asset_data['price'])}</p>")
-        st.markdown(f"<p class=\"card-label\">Trend</p><p class=\"card-value\">{asset_data['trend']}</p>")
-        if asset_data["signal"] not in ["PAUSED"]:
-            st.markdown(f"<p class=\"card-label\">Entry</p><p class=\"card-value\">{format_price(asset_data['entry'])}</p>")
-            st.markdown(f"<p class=\"card-label\">Stop loss</p><p class=\"card-value\">{format_price(asset_data['stop_loss'])}</p>")
-            st.markdown(f"<p class=\"card-label\">Take profit</p><p class=\"card-value\">{format_price(asset_data['take_profit'])}</p>")
-            st.markdown(f"<p class=\"card-label\">R:R</p><p class=\"card-value\">{asset_data['risk_reward']:.2f}:1</p>")
-        st.markdown("</div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.markdown(f"### {asset_data['name']}")
+            st.caption(f"{asset_data['active_source']} • {asset_data['last_update'].strftime('%H:%M:%S UTC') if asset_data['last_update'] else 'n/a'}")
+            
+            # Status badge
+            st.markdown(f"**Signal:** {status_label}")
+            if expiry_text:
+                st.markdown(f"**Expires:** {expiry_text}")
+            st.markdown(f"**Timeframe:** {asset_data.get('timeframe', 'n/a')}")
+            st.markdown(f"**Score:** {asset_data['score']}  •  **Confidence:** {asset_data['confidence']}%")
+            st.markdown(f"**Current Price:** {format_price(asset_data['price'])}")
+            st.markdown(f"**Trend:** {asset_data['trend']}")
+            
+            if asset_data.get("signal_type"):
+                st.markdown(f"**Signal Type:** {asset_data['signal_type']}")
+            
+            if asset_data["signal"] not in ["PAUSED", "WAIT", "SETUP FORMING", "NO TRADE"]:
+                st.markdown(f"**Entry:** {format_price(asset_data['entry'])}")
+                st.markdown(f"**Stop Loss:** {format_price(asset_data['stop_loss'])}")
+                st.markdown(f"**Take Profit:** {format_price(asset_data['take_profit'])}")
+                st.markdown(f"**R:R:** {asset_data['risk_reward']:.2f}:1")
+    
     with middle:
         fig = plot_asset_history(history, asset_data)
         if fig:
             st.plotly_chart(fig, use_container_width=True)
         else:
-            st.markdown("<div class=\"asset-card\"><p>No recent chart data available.</p></div>", unsafe_allow_html=True)
+            with st.container(border=True):
+                st.info("No recent chart data available.")
+    
     with right:
-        st.markdown(f"<div class=\"asset-card\">", unsafe_allow_html=True)
-        st.markdown(f"<p class=\"card-label\">Score</p><p class=\"card-value\">{asset_data['score']}%</p>")
-        st.markdown(f"<p class=\"card-label\">Confidence</p><p class=\"card-value\">{asset_data['confidence']}%</p>")
-        st.markdown(f"<p class=\"card-label\">Market strength</p><p class=\"card-value\">{asset_data['market_strength']}</p>")
-        st.markdown(f"<p class=\"card-label\">Whale status</p><p class=\"card-value\">{asset_data['whale_status']}</p>")
-        st.markdown(f"<p class=\"card-label\">Session status</p><p class=\"card-value\">{asset_data['session_status']}</p>")
-        st.markdown(f"<p class=\"card-label\">Macro status</p><p class=\"card-value\">{asset_data['macro_status']}</p>")
-        st.markdown(f"<p class=\"card-label\">Reason</p><p class=\"card-value\">{asset_data['reasons']}</p>")
-        st.markdown("</div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.markdown(f"**Score:** {asset_data['score']}%")
+            st.markdown(f"**Confidence:** {asset_data['confidence']}%")
+            st.markdown(f"**Market Strength:** {asset_data['market_strength']}")
+            st.markdown(f"**Whale Status:** {asset_data['whale_status']}")
+            st.markdown(f"**Session:** {asset_data['session_status']}")
+            st.markdown(f"**Macro:** {asset_data['macro_status']}")
+            if asset_data.get("timeframe"):
+                st.markdown(f"**Timeframe:** {asset_data['timeframe']}")
+            st.markdown(f"**Reason:** {asset_data['reasons']}")
 
 
 def build_summary_cards(results):
@@ -498,32 +817,48 @@ def build_summary_cards(results):
             status_class = {
                 "BUY": "status-buy",
                 "SELL": "status-sell",
+                "SETUP FORMING": "status-wait",
                 "WAIT": "status-wait",
                 "NO TRADE": "status-no-trade",
                 "PAUSED": "status-paused",
                 "RISK LOCK": "status-paused",
             }.get(asset_data["signal"], "status-wait")
-            st.markdown(
-                f"<div class=\"asset-card\"><div class=\"asset-title\">{asset_data['name']}</div>"
-                f"<div class=\"status-pill {status_class}\">{asset_data['signal']}</div>"
-                f"<p class=\"card-label\">{format_price(asset_data['price'])}</p>"
-                f"<p class=\"card-label\">{asset_data['active_source']}</p></div>",
-                unsafe_allow_html=True,
-            )
+            signal_display = asset_data.get("signal_display", asset_data["signal"])
+            
+            with st.container(border=True):
+                st.markdown(f"### {asset_data['name']}")
+                st.markdown(f"**{signal_display}**")
+                st.markdown(f"Score: {asset_data['score']}  •  Confidence: {asset_data['confidence']}%")
+                if asset_data.get("timeframe"):
+                    st.markdown(f"Timeframe: {asset_data['timeframe']}")
+                if asset_data.get("expiry_time"):
+                    now = datetime.now(timezone.utc)
+                    remaining = asset_data["expiry_time"] - now
+                    if remaining.total_seconds() > 0:
+                        minutes = int(remaining.total_seconds() / 60)
+                        st.markdown(f"Expires in: {minutes}m")
+                st.caption(f"{format_price(asset_data['price'])}")
+                st.caption(f"{asset_data['active_source']}")
 
 
 def main():
-    st.markdown("# Institutional Smart-Money Execution Terminal")
-    st.markdown("#### Live market intelligence for Gold, Bitcoin, Ethereum and major crypto flow")
+    st.markdown("# Short-Term Scalp Terminal")
+    st.markdown("#### Fast intraday execution • 10m-30m timeframes • High-frequency signals")
 
     with st.sidebar:
-        st.title("Terminal controls")
+        st.title("Terminal Controls")
         account_balance = st.number_input("Account balance", min_value=1000.0, value=100000.0, step=1000.0, format="%.2f")
         risk_percent = st.slider("Risk % per trade", min_value=0.1, max_value=5.0, value=1.0, step=0.1)
         max_drawdown = st.slider("Max daily drawdown %", min_value=1, max_value=12, value=5)
         st.markdown("---")
-        st.markdown("### Execution filter")
-        st.markdown("Signal validity is refreshed every 10 seconds.")
+        st.markdown("### Short-Term Settings")
+        st.markdown("📊 Signal validity: 10-30 minutes only")
+        st.markdown("⏱️ Auto-refresh: Every 10 seconds")
+        st.markdown("🎯 Focus: Scalp trades only")
+
+    if "startup_checked" not in st.session_state:
+        run_startup_diagnostics()
+        st.session_state["startup_checked"] = True
 
     dxy_history = fetch_dxy()
     global_sentiment = safe_request("https://api.coingecko.com/api/v3/global")
@@ -534,22 +869,21 @@ def main():
 
     all_paused = all(signal["signal"] == "PAUSED" for signal in signals)
     if all_paused:
-        st.markdown("<div class=\"status-pill status-paused\" style=\"width:100%; text-align:center; margin-bottom:20px;\">GLOBAL PAUSED — all live feeds are restoring</div>", unsafe_allow_html=True)
+        st.warning("🔄 GLOBAL PAUSED — restoring live feeds", icon="⚠️")
 
     build_summary_cards(signals)
     st.markdown("---")
 
     for key, config in ASSET_CONFIG.items():
         asset_data = st.session_state[CACHE_KEY].get(key, {})
-        history = fetch_yahoo_history(config["primary_ticker"], period="14d", interval="15m") if asset_data else pd.DataFrame()
+        history = fetch_short_term_history(config["primary_ticker"], asset_data.get("timeframe")) if asset_data else pd.DataFrame()
         render_asset_panel(asset_data, history)
 
     st.markdown("---")
-    st.markdown(
-        "<div style=\"padding:14px 16px; border-radius:16px; background:#07101c; color:#cbd5e1;\">"
-        "Live refresh every 10 seconds. Signal engine is built to preserve asset independence and use fallback data when needed."
-        "</div>",
-        unsafe_allow_html=True,
+    st.info(
+        "📡 **Live Refresh Every 10 Seconds** — Built for fast intraday scalp trading. Signals expire in 10-30 minutes. "
+        "All feeds use fallback data when needed for continuous operation.",
+        icon="ℹ️"
     )
 
 
